@@ -1,0 +1,16 @@
+gradio>=6,<7
+google-genai>=3.6,<4
+httpx>=0.28,<1
+httpx2>=2,<3
+imageio-ffmpeg>=0.6,<1
+langchain-core>=1.8.5,<2
+langchain-google-genai>=4.5.4,<5
+langchain-openai>=1.8.5,<2
+langsmith>=0.16,<1
+openai>=2,<3
+python-dotenv>=1.2,<2
+Pillow>=12
+pypdf>=7,<8
+PyMuPDF>=1.26.5,<2
+reportlab>=5,<6
+winocr>=0.0.15; sys_platform == "win32" and python_version >= "3.11"
