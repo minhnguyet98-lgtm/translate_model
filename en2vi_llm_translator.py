@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import wave
 from base64 import b64encode
+from contextlib import nullcontext
 from html import escape
 from pathlib import Path
 from threading import Lock
@@ -24,8 +25,6 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_google_genai.chat_models import ChatGoogleGenerativeAIError
 from langsmith import traceable, tracing_context
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageStat
-from pypdf import PdfReader
-from pypdf.errors import PyPdfError
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.pdfbase import pdfmetrics
@@ -42,6 +41,7 @@ load_dotenv(APP_DIR / ".env")
 
 GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
 GEMINI_REVIEW_MODEL = "gemini-3.5-flash-lite"
+GEMINI_HELIUM_MODEL = "gemini-helium"
 NVIDIA_API_KEY = (os.getenv("NVIDIA_API_KEY") or "").strip()
 GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or "").strip()
 MODELS = {
@@ -185,6 +185,7 @@ MAX_IMAGE_PIXELS = 20_000_000
 MAX_PDF_BYTES = 20 * 1024 * 1024
 MAX_VIDEO_BYTES = 100 * 1024 * 1024
 MAX_VIDEO_AUDIO_SECONDS = 7 * 60
+VIDEO_CHUNK_SECONDS = 15
 VIDEO_EXTENSIONS = [".mp4", ".mov", ".webm", ".mkv"]
 
 if os.getenv("LANGSMITH_API_KEY"):
@@ -307,6 +308,10 @@ class NemotronOutputError(RuntimeError):
     """The response could not be used, but a smaller request may succeed."""
 
 
+class NemotronTokenLimitError(NemotronOutputError):
+    """The model used its full output budget before finishing."""
+
+
 def translate_nemotron_items(texts, prompt, max_tokens, *, dialogue=False, context=None, summarize=False):
     """Map stable IDs back to positions. Never guess which item was omitted from a list."""
     instructions = (
@@ -427,7 +432,7 @@ def translate_with_nemotron(text, prompt, max_tokens, response_schema, image):
         raise NemotronOutputError("Nemotron không trả về nội dung.")
     choice = response.choices[0]
     if choice.finish_reason == "length":
-        raise NemotronOutputError("Nemotron đã hết token đầu ra. Hãy tăng giới hạn hoặc chia nhỏ nội dung.")
+        raise NemotronTokenLimitError("Nemotron đã hết token đầu ra. Hãy tăng giới hạn hoặc chia nhỏ nội dung.")
     if choice.finish_reason == "content_filter" or choice.message.refusal:
         raise RuntimeError("Nemotron từ chối xử lý nội dung này.")
     result = (choice.message.content or "").strip()
@@ -476,14 +481,27 @@ def transcribe_whisper(audio_data, mime_type, filename, direction):
     return segments
 
 
-def kiem_chung_ban_dich(material, context, glossary, *, image=None, direction=DEFAULT_DIRECTION, provider="Gemini"):
+def kiem_chung_ban_dich(
+    material, context, glossary, *, image=None, direction=DEFAULT_DIRECTION, provider="Gemini", review_model=None,
+):
+    if review_model == GEMINI_HELIUM_MODEL:
+        if not GEMINI_API_KEY:
+            raise RuntimeError("Hãy thêm GEMINI_API_KEY vào tệp .env để kiểm chứng bằng Gemini Helium.")
+        provider = "Gemini"
+        gemini_model = GEMINI_HELIUM_MODEL
+    else:
+        gemini_model = GEMINI_REVIEW_MODEL if provider == "Gemini" else None
+
     source, target = DIRECTIONS[direction]
     payload = {**material, "context": context or "", "glossary": glossary or ""}
-    response = translate_engine(
-        json.dumps(payload, ensure_ascii=False), REVIEW_PROMPT.format(source=source, target=target), 2048,
-        response_schema=REVIEW_SCHEMA, provider=provider, media=image,
-        gemini_model=GEMINI_REVIEW_MODEL if provider == "Gemini" else None,
-    )
+    text = json.dumps(payload, ensure_ascii=False)
+    prompt = REVIEW_PROMPT.format(source=source, target=target)
+    options = dict(response_schema=REVIEW_SCHEMA, provider=provider, media=image, gemini_model=gemini_model)
+    try:
+        response = translate_engine(text, prompt, 2048, **options)
+    except NemotronTokenLimitError:
+        prompt += " Mỗi trích dẫn tối đa 20 từ và chỉ nêu một câu giải thích, một câu sửa cho mỗi lỗi."
+        response = translate_engine(text, prompt, 8192, **options)
     try:
         review = json.loads(response)
         sections = [REVIEW_VERDICTS[review["verdict"]]]
@@ -524,22 +542,21 @@ def doc_tep_gioi_han(path, max_bytes, message):
     return data
 
 
-def trich_trang_co_van_ban(reader, layout_document=None):
-    for page_number, page in enumerate(reader.pages, start=1):
-        text = page.extract_text() or ""
-        if not text.strip() and layout_document is not None:
-            with PDF_PREVIEW_LOCK:
-                text = layout_document[page_number - 1].get_text()
+def trich_trang_co_van_ban(document):
+    for page_number in range(1, len(document) + 1):
+        with PDF_PREVIEW_LOCK:
+            text = document[page_number - 1].get_text()
         if text.strip():
             yield page_number, text.strip("\r\n")
 
 
-def lay_mau_pdf(reader, used_pages):
-    page_count = len(reader.pages)
+def lay_mau_pdf(document, used_pages):
+    page_count = len(document)
     sample_pages = {(page_count + 1) // 2, page_count} - used_pages
     excerpts = []
     for page_number in sorted(sample_pages):
-        text = (reader.pages[page_number - 1].extract_text() or "").strip()
+        with PDF_PREVIEW_LOCK:
+            text = document[page_number - 1].get_text().strip()
         if text:
             excerpts.append({"page_number": page_number, "excerpt": text[:PDF_CONTEXT_CHARS]})
     return excerpts
@@ -569,16 +586,41 @@ def dich_pdf(
     pdf_data, system_prompt, max_tokens, progress, provider="Gemini", *,
     review_pages=None, direction=DEFAULT_DIRECTION, layout_document=None,
 ):
+    for _, result in xu_ly_pdf(
+        pdf_data, system_prompt, max_tokens, progress, provider,
+        review_pages=review_pages, direction=direction, layout_document=layout_document,
+    ):
+        return result
+
+
+def xu_ly_pdf(
+    pdf_data, system_prompt, max_tokens, progress, provider, *,
+    review_pages, direction, layout_document, preview=False,
+):
     model = MODELS.get(provider)
     if model is None:
         raise RuntimeError("Hãy chọn model dịch PDF hợp lệ.")
-    reader = PdfReader(io.BytesIO(pdf_data))
-    if reader.is_encrypted and not reader.decrypt(""):
-        raise RuntimeError("PDF được bảo vệ bằng mật khẩu. Hãy tải lên bản đã mở khóa.")
+
+    keep_layout = layout_document is not None
+    with (nullcontext(layout_document) if keep_layout else pymupdf.open(stream=pdf_data, filetype="pdf")) as document:
+        if not document.is_pdf:
+            raise ValueError("Tệp tải lên không phải PDF.")
+        if document.needs_pass:
+            raise RuntimeError("PDF được bảo vệ bằng mật khẩu. Hãy tải lên bản đã mở khóa.")
+        yield from _dich_pdf(
+            document, pdf_data, system_prompt, max_tokens, progress, provider, model,
+            review_pages=review_pages, direction=direction, keep_layout=keep_layout, preview=preview,
+        )
+
+
+def _dich_pdf(
+    document, pdf_data, system_prompt, max_tokens, progress, provider, model, *,
+    review_pages, direction, keep_layout, preview,
+):
 
     base_prompt = (system_prompt or "").strip() or tao_yeu_cau_dich("", "", "", direction)
     page_prompt = f"{base_prompt}\n\n{PDF_PAGE_INSTRUCTIONS}"
-    if layout_document is not None:
+    if keep_layout:
         page_prompt += (
             "\nsource_to_translate là danh sách các vùng chữ theo thứ tự trên trang. "
             "Trả translation là danh sách bản dịch có đúng số phần tử và cùng thứ tự. "
@@ -588,7 +630,7 @@ def dich_pdf(
     first_page_prompt = f"{page_prompt}\n\n{PDF_DOCUMENT_INSTRUCTIONS}"
     fingerprint = hashlib.sha256(pdf_data)
     fingerprint.update(json.dumps([model, first_page_prompt, max_tokens, PDF_CONTEXT_CHARS]).encode("utf-8"))
-    if provider == "Nemotron" and layout_document is not None:
+    if provider == "Nemotron" and keep_layout:
         fingerprint.update(b"indexed-blocks-v1")
     progress_dir = PROGRESS_DIR / fingerprint.hexdigest()
     page_cache_dir = progress_dir
@@ -596,8 +638,8 @@ def dich_pdf(
     translated_pages = []
     layout_pages = []
     font_sizes = {}
-    page_count = len(reader.pages)
-    source_pages = trich_trang_co_van_ban(reader, layout_document)
+    page_count = len(document)
+    source_pages = trich_trang_co_van_ban(document)
     previous_text = ""
     current_page = next(source_pages, None)
     while current_page is not None:
@@ -605,13 +647,14 @@ def dich_pdf(
         next_page = next(source_pages, None)
         next_text = next_page[1] if next_page is not None else ""
         blocks = None
-        if layout_document is not None:
+        if keep_layout:
             with PDF_PREVIEW_LOCK:
-                blocks = read_text_blocks(layout_document[page_number - 1])
+                blocks = read_text_blocks(document[page_number - 1])
             if not blocks:
                 current_page = next_page
                 continue
-        progress((page_number - 1, page_count), desc=f"Đang xử lý trang {page_number} / {page_count}")
+        if progress is not None:
+            progress((page_number - 1, page_count), desc=f"Đang xử lý trang {page_number} / {page_count}")
         page_path = page_cache_dir / f"{page_number}.json"
         try:
             response = page_path.read_text(encoding="utf-8")
@@ -623,7 +666,7 @@ def dich_pdf(
                 "next_page_start": next_text[:PDF_CONTEXT_CHARS],
             }
             if document_context is None and next_page is not None:
-                page_input["document_excerpts"] = lay_mau_pdf(reader, {page_number, next_page[0]})
+                page_input["document_excerpts"] = lay_mau_pdf(document, {page_number, next_page[0]})
                 prompt = first_page_prompt
                 schema = PDF_FIRST_PAGE_SCHEMA
             else:
@@ -652,6 +695,12 @@ def dich_pdf(
             with PDF_PREVIEW_LOCK:
                 collect_font_sizes(blocks, translated, font_sizes)
             layout_pages.append((page_number, blocks, translated))
+            if preview:
+                try:
+                    image = xem_truoc_trang_da_dich(document, page_number, blocks, translated, font_sizes)
+                except (IndexError, OSError, RuntimeError, ValueError):
+                    image = None
+                yield "page", (page_number, page_count, image)
             translated = "\n\n".join(translated)
         if review_pages is not None:
             review_pages.append((page_number, {
@@ -671,17 +720,18 @@ def dich_pdf(
 
     if not translated_pages:
         raise RuntimeError("PDF không có văn bản trích xuất được. Với bản quét, dùng tab Hình ảnh để dịch ảnh từng trang.")
-    progress((page_count, page_count), desc="Đang tạo bản dịch PDF")
+    if progress is not None:
+        progress((page_count, page_count), desc="Đang tạo bản dịch PDF")
     result_path = page_cache_dir / f"translated_{direction[-2:]}.pdf"
-    if layout_document is None:
+    if not keep_layout:
         result_data = xuat_pdf_tieng_viet("\n\n".join(translated_pages))
     else:
         with PDF_PREVIEW_LOCK:
             for page_number, blocks, translations in layout_pages:
-                replace_text_blocks(layout_document[page_number - 1], blocks, translations, font_sizes)
-            result_data = layout_document.tobytes(garbage=4, deflate=True)
+                replace_text_blocks(document[page_number - 1], blocks, translations, font_sizes)
+            result_data = document.tobytes(garbage=4, deflate=True)
     luu_ket_qua(result_path, result_data)
-    return result_path, len(translated_pages), page_count
+    yield "complete", (result_path, len(translated_pages), page_count)
 
 
 def xuat_pdf_tieng_viet(text):
@@ -728,6 +778,7 @@ def dich_van_ban_va_kiem_chung(
     try:
         review = kiem_chung_ban_dich(
             {"source_text": text, "translation": translation}, context, glossary, direction=direction, provider=provider,
+            review_model=verify,
         )
     except RuntimeError as exc:
         review = f"Chưa kiểm chứng được bản dịch. {exc}"
@@ -736,6 +787,7 @@ def dich_van_ban_va_kiem_chung(
 
 def dich_cac_doan_am_thanh(
     audio_path, system_prompt, max_tokens, context="", glossary="", provider="Gemini", direction=DEFAULT_DIRECTION,
+    *, allow_empty=False,
 ):
     if not audio_path:
         raise gr.Error("Hãy thu âm hoặc tải tệp âm thanh lên.")
@@ -778,6 +830,8 @@ def dich_cac_doan_am_thanh(
             if not isinstance(segments, list):
                 raise ValueError("Invalid segments")
             if not segments:
+                if allow_empty:
+                    return []
                 raise RuntimeError("Không nhận ra lời nói. Hãy kiểm tra bản thu.")
             if provider == "Nemotron":
                 rows, _ = translate_nemotron_items(
@@ -825,7 +879,7 @@ def dich_giong_noi(
     return "\n\n".join(transcript), "\n\n".join(translation)
 
 
-def tao_phu_de(segments, duration_ms):
+def tao_phu_de(segments, duration_ms, *, allow_empty=False):
     cues = []
     for segment in segments:
         start = segment["start_ms"]
@@ -835,7 +889,7 @@ def tao_phu_de(segments, duration_ms):
         text = escape(" ".join(segment["translation"].split()), quote=False)
         text = text.replace("{", "｛").replace("}", "｝").replace("\\", "＼")
         cues.append(f"{len(cues) + 1}\n{dinh_dang_moc_thoi_gian(start)} --> {dinh_dang_moc_thoi_gian(end)}\n{text}\n")
-    if not cues:
+    if not cues and not allow_empty:
         raise RuntimeError("Không có lời dịch khớp với thời lượng video.")
     return "\n".join(cues)
 
@@ -856,6 +910,25 @@ def dich_video(
     video_path, system_prompt, max_tokens, context="", glossary="", provider="Gemini", direction=DEFAULT_DIRECTION,
     progress=gr.Progress(),
 ):
+    for _, path in xu_ly_video(
+        video_path, system_prompt, max_tokens, context, glossary, provider, direction, progress=progress,
+    ):
+        return path
+
+
+def dich_video_tung_buoc(
+    video_path, system_prompt, max_tokens, context="", glossary="", provider="Gemini", direction=DEFAULT_DIRECTION,
+):
+    yield None
+    for kind, path in xu_ly_video(
+        video_path, system_prompt, max_tokens, context, glossary, provider, direction, preview=True,
+    ):
+        yield {kind: gr.FileData(path=path, orig_name=Path(path).name).model_dump()}
+
+
+def xu_ly_video(
+    video_path, system_prompt, max_tokens, context, glossary, provider, direction, *, preview=False, progress=None,
+):
     if not video_path:
         raise gr.Error("Hãy tải video cần dịch.")
     source = Path(video_path).resolve()
@@ -869,22 +942,55 @@ def dich_video(
             video_input = [
                 "-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm", "-i", str(source),
             ]
-            progress(0.1, desc="Đang trích âm thanh")
+            if progress is not None:
+                progress(0.1, desc="Đang trích âm thanh")
             chay_ffmpeg(
                 [*video_input, "-map", "0:a:0", "-t", str(MAX_VIDEO_AUDIO_SECONDS + 1),
                  "-ac", "1", "-ar", "16000", "speech.wav"],
                 work_dir, 120, "Không đọc được video hoặc video không có đường tiếng.",
             )
+            segments = []
             with wave.open(str(work_dir / "speech.wav")) as audio:
-                duration_ms = (audio.getnframes() * 1000) // audio.getframerate()
-            if duration_ms > MAX_VIDEO_AUDIO_SECONDS * 1000:
-                raise RuntimeError("Đường tiếng dài quá 7 phút. Hãy cắt video thành các đoạn ngắn hơn.")
-            progress(0.3, desc="Đang chép lời và dịch")
-            segments = dich_cac_doan_am_thanh(
-                work_dir / "speech.wav", system_prompt, max_tokens, context, glossary, provider, direction,
-            )
+                rate = audio.getframerate()
+                total_frames = audio.getnframes()
+                duration_ms = total_frames * 1000 // rate
+                if duration_ms > MAX_VIDEO_AUDIO_SECONDS * 1000:
+                    raise RuntimeError("Đường tiếng dài quá 7 phút. Hãy cắt video thành các đoạn ngắn hơn.")
+
+                chunk_path = work_dir / "doan.wav"
+                frames_per_chunk = rate * VIDEO_CHUNK_SECONDS
+                for offset in range(0, total_frames, frames_per_chunk):
+                    end_frame = min(offset + frames_per_chunk, total_frames)
+                    start_ms = offset * 1000 // rate
+                    end_ms = end_frame * 1000 // rate
+                    if progress is not None:
+                        progress(0.2 + 0.55 * offset / total_frames, desc="Đang chép lời và dịch")
+
+                    with wave.open(str(chunk_path), "wb") as chunk:
+                        chunk.setnchannels(audio.getnchannels())
+                        chunk.setsampwidth(audio.getsampwidth())
+                        chunk.setframerate(rate)
+                        chunk.writeframes(audio.readframes(end_frame - offset))
+                    chunk_segments = dich_cac_doan_am_thanh(
+                        chunk_path, system_prompt, max_tokens, context, glossary, provider, direction, allow_empty=True,
+                    )
+                    segments.extend(
+                        {**segment, "start_ms": start_ms + segment["start_ms"],
+                         "end_ms": min(start_ms + segment["end_ms"], end_ms)}
+                        for segment in chunk_segments
+                        if segment["start_ms"] < end_ms - start_ms
+                    )
+                    if preview:
+                        clip = xuat_doan_video_xem_truoc(
+                            video_input, work_dir, chunk_segments, start_ms, end_ms, offset // frames_per_chunk,
+                        )
+                        yield "segment", clip
+
+            if not segments:
+                raise RuntimeError("Không nhận ra lời nói để tạo phụ đề. Hãy kiểm tra đường tiếng của video.")
             (work_dir / "subs.srt").write_text(tao_phu_de(segments, duration_ms), encoding="utf-8")
-            progress(0.7, desc="Đang gắn phụ đề")
+            if progress is not None:
+                progress(0.8, desc="Đang gắn phụ đề")
             chay_ffmpeg(
                 [*video_input, "-map", "0:v:0", "-map", "0:a:0",
                  "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2,subtitles=subs.srt:force_style='Alignment=2,MarginV=24,Outline=2'",
@@ -894,12 +1000,33 @@ def dich_video(
             result = gr.processing_utils.save_file_to_cache(
                 work_dir / "video_phu_de.mp4", gr.utils.get_upload_folder(),
             )
-            progress(1, desc="Hoàn tất")
-            return result
+            if progress is not None:
+                progress(1, desc="Hoàn tất")
+            yield "complete", result
     except (OSError, wave.Error) as exc:
         raise gr.Error("Không thể đọc hoặc ghi dữ liệu video.") from exc
     except RuntimeError as exc:
         raise gr.Error(str(exc)) from exc
+
+
+def xuat_doan_video_xem_truoc(video_input, work_dir, segments, start_ms, end_ms, index):
+    duration_ms = end_ms - start_ms
+    subtitles = tao_phu_de(segments, duration_ms, allow_empty=True)
+    filters = ["scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"]
+    if subtitles:
+        (work_dir / "doan.srt").write_text(subtitles, encoding="utf-8")
+        filters.append("subtitles=doan.srt:force_style='Alignment=2,MarginV=24,Outline=2'")
+    name = f"doan_{index:03d}.mp4"
+    chay_ffmpeg(
+        ["-ss", f"{start_ms / 1000:.3f}", *video_input, "-t", f"{duration_ms / 1000:.3f}",
+         "-map", "0:v:0", "-map", "0:a:0", "-vf", ",".join(filters),
+         "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+         "-maxrate", "2M", "-bufsize", "4M", "-c:a", "aac",
+         "-movflags", "+empty_moov+default_base_moof+frag_keyframe", name],
+        work_dir, 120, "Không tạo được đoạn xem trước của video.",
+    )
+    # Gradio needs the file after the generator resumes, so move it out of the work directory.
+    return gr.processing_utils.save_file_to_cache(work_dir / name, gr.utils.get_upload_folder())
 
 
 def ngat_dong(draw, text, font, width):
@@ -1096,6 +1223,7 @@ def dich_anh_va_kiem_chung(
     try:
         review = kiem_chung_ban_dich(
             {"translation": translation}, context, glossary, image=source_image, direction=direction, provider=provider,
+            review_model=verify,
         )
     except RuntimeError as exc:
         review = f"Chưa kiểm chứng được bản dịch. {exc}"
@@ -1104,13 +1232,29 @@ def dich_anh_va_kiem_chung(
 
 def tao_anh_trang_pdf(pdf_path, page_number):
     with PDF_PREVIEW_LOCK, pymupdf.open(pdf_path) as pdf:
-        pixmap = pdf[page_number - 1].get_pixmap(dpi=135, colorspace=pymupdf.csRGB)
-        return Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples), len(pdf)
+        return render_trang_pdf(pdf[page_number - 1]), len(pdf)
+
+
+def render_trang_pdf(page):
+    dpi = max(1, min(135, int(2048 * 72 / max(page.rect.width, page.rect.height))))
+    pixmap = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csRGB)
+    return Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+
+
+def xem_truoc_trang_da_dich(document, page_number, blocks, translations, font_sizes):
+    with PDF_PREVIEW_LOCK, pymupdf.open() as preview:
+        index = page_number - 1
+        preview.insert_pdf(document, from_page=index, to_page=index)
+        page = preview[0]
+        replace_text_blocks(page, blocks, translations, font_sizes)
+        return render_trang_pdf(page)
 
 
 def xem_trang_pdf(page_number, pdf_path):
     if not page_number or not pdf_path:
         return None
+    if isinstance(pdf_path, dict):
+        return pdf_path.get(page_number)
 
     try:
         preview, _ = tao_anh_trang_pdf(pdf_path, page_number)
@@ -1128,34 +1272,58 @@ def dich_tai_lieu(
     pdf_path, system_prompt, max_tokens, progress=gr.Progress(), context="", glossary="", provider="Gemini",
     direction=DEFAULT_DIRECTION, *, review_pages=None,
 ):
-    if not pdf_path:
-        return xoa_ket_qua_pdf("Hãy tải tệp PDF cần dịch.")
+    for _, result in xu_ly_tai_lieu(
+        pdf_path, system_prompt, max_tokens, progress, context, glossary, provider, direction,
+        review_pages=review_pages,
+    ):
+        return result
 
+
+def xu_ly_tai_lieu(
+    pdf_path, system_prompt, max_tokens, progress, context, glossary, provider, direction, *,
+    review_pages, preview=False,
+):
+    if not pdf_path:
+        yield "complete", xoa_ket_qua_pdf("Hãy tải tệp PDF cần dịch.")
+        return
+
+    preview_page = 1
     try:
         prompt = tao_yeu_cau_dich(system_prompt, context, glossary, direction)
         pdf_data = doc_tep_gioi_han(pdf_path, MAX_PDF_BYTES, "PDF vượt dung lượng tối đa 20 MB.")
         with pymupdf.open(stream=pdf_data, filetype="pdf") as layout_document:
-            result_path, translated_count, page_count = dich_pdf(
-                pdf_data, prompt, max_tokens, progress,
-                provider=provider, review_pages=review_pages, direction=direction, layout_document=layout_document,
-            )
-    except (PyPdfError, ValueError):
-        return xoa_ket_qua_pdf("Không đọc được PDF. Hãy kiểm tra tệp và thử lại.")
+            for kind, result in xu_ly_pdf(
+                pdf_data, prompt, max_tokens, progress, provider, review_pages=review_pages,
+                direction=direction, layout_document=layout_document, preview=preview,
+            ):
+                if kind == "page":
+                    page_number, _, image = result
+                    if image is not None:
+                        preview_page = page_number
+                    yield kind, result
+                else:
+                    result_path, translated_count, page_count = result
+    except (pymupdf.FileDataError, ValueError):
+        yield "complete", xoa_ket_qua_pdf("Không đọc được PDF. Hãy kiểm tra tệp và thử lại.")
+        return
     except OSError:
-        return xoa_ket_qua_pdf("Không thể đọc hoặc ghi dữ liệu PDF. Hãy kiểm tra dung lượng và quyền truy cập.")
+        yield "complete", xoa_ket_qua_pdf("Không thể đọc hoặc ghi dữ liệu PDF. Hãy kiểm tra dung lượng và quyền truy cập.")
+        return
     except RuntimeError as exc:
-        return xoa_ket_qua_pdf(str(exc))
+        yield "complete", xoa_ket_qua_pdf(str(exc))
+        return
 
     status = f"Đã dịch {translated_count} / {page_count} trang PDF."
     if translated_count < page_count:
         status += " Các trang không có lớp văn bản được giữ nguyên."
     try:
-        preview, preview_pages = tao_anh_trang_pdf(result_path, 1)
+        image, preview_pages = tao_anh_trang_pdf(result_path, preview_page)
     except (IndexError, OSError, RuntimeError, ValueError):
         status += " Không tạo được bản xem trước. Bạn vẫn có thể tải tệp PDF."
-        return status, str(result_path), None, gr.update(choices=[], value=None, visible=False), None
-    pages = gr.update(choices=list(range(1, preview_pages + 1)), value=1, visible=True)
-    return status, str(result_path), str(result_path), pages, preview
+        yield "complete", (status, str(result_path), None, gr.update(choices=[], value=None, visible=False), None)
+        return
+    pages = gr.update(choices=list(range(1, preview_pages + 1)), value=preview_page, visible=True, interactive=True)
+    yield "complete", (status, str(result_path), str(result_path), pages, image)
 
 
 def dich_pdf_va_kiem_chung(
@@ -1171,20 +1339,82 @@ def dich_pdf_va_kiem_chung(
         gr.Warning(escape(status))
     if result_path is None or not review_pages:
         return (*result, "")
+    review = kiem_chung_cac_trang_pdf(review_pages, progress, context, glossary, provider, verify, direction)
+    return (*result, review)
 
+
+def kiem_chung_cac_trang_pdf(review_pages, progress, context, glossary, provider, verify, direction):
     reviews = []
-    error = ""
+    checked = 0
     for index, (page_number, material) in enumerate(review_pages):
-        progress((index, len(review_pages)), desc=f"Đang kiểm chứng trang {page_number}")
+        if progress is not None:
+            progress((index, len(review_pages)), desc=f"Đang kiểm chứng trang {page_number}")
         try:
-            review = kiem_chung_ban_dich(material, context, glossary, direction=direction, provider=provider)
+            review = kiem_chung_ban_dich(
+                material, context, glossary, direction=direction, provider=provider, review_model=verify,
+            )
+        except NemotronTokenLimitError:
+            reviews.append(f"Trang {page_number} · Chưa kiểm chứng được vì Nemotron đã hết token đầu ra.")
+            continue
         except RuntimeError as exc:
-            error = f"Dừng kiểm chứng tại trang {page_number}. {exc}"
+            reviews.append(f"Dừng kiểm chứng tại trang {page_number}. {exc}")
             break
         reviews.append(f"Trang {page_number} · {review}")
+        checked += 1
 
-    summary = f"Đã kiểm chứng {len(reviews)} / {len(review_pages)} trang có văn bản."
-    return (*result, "\n\n".join(part for part in (summary, error, *reviews) if part))
+    summary = f"Đã kiểm chứng {checked} / {len(review_pages)} trang có văn bản."
+    return "\n\n".join([summary, *reviews])
+
+
+def thanh_tien_do_pdf(label, completed=None, total=None):
+    limits = "" if total is None else f' value="{completed}" max="{total}"'
+    return gr.update(
+        value=f"<label><span>{escape(label)}</span><progress{limits}></progress></label>", visible=True,
+    )
+
+
+def dich_pdf_tung_buoc(
+    pdf_path, system_prompt, max_tokens, context="", glossary="", provider="Gemini", verify=True,
+    direction=DEFAULT_DIRECTION,
+):
+    hidden = gr.update(visible=False)
+    yield (*xoa_ket_qua_pdf()[1:], "", thanh_tien_do_pdf("Đang dịch PDF…") if pdf_path else hidden)
+    review_pages = [] if verify else None
+    preview_paths = {}
+    for kind, result in xu_ly_tai_lieu(
+        pdf_path, system_prompt, max_tokens, None, context, glossary, provider, direction,
+        review_pages=review_pages, preview=True,
+    ):
+        if kind == "page":
+            page_number, page_count, image = result
+            paths, page, preview = gr.skip(), gr.skip(), gr.skip()
+            if image is not None:
+                first = not preview_paths
+                path = gr.processing_utils.save_pil_to_cache(image, gr.utils.get_upload_folder(), format="png")
+                preview_paths[page_number] = path
+                paths = preview_paths.copy()
+                page = gr.update(choices=list(paths), visible=True, interactive=True)
+                if first:
+                    page["value"] = page_number
+                    preview = path
+            label = f"Đã xử lý {page_number} / {page_count} trang"
+            progress = thanh_tien_do_pdf(label, page_number, page_count)
+            yield gr.skip(), paths, page, preview, gr.skip(), progress
+            continue
+        status, result_path, preview_path, pages, image = result
+        if preview_path is None:
+            gr.Warning(escape(status))
+        if result_path is None:
+            yield gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), hidden
+            return
+        if preview_paths and preview_path is not None:
+            pages.pop("value", None)
+            image = gr.skip()
+        progress = thanh_tien_do_pdf("Đang kiểm chứng bản dịch…") if review_pages else hidden
+        yield result_path, preview_path, pages, image, "", progress
+        if review_pages:
+            review = kiem_chung_cac_trang_pdf(review_pages, None, context, glossary, provider, verify, direction)
+            yield gr.skip(), gr.skip(), gr.skip(), gr.skip(), review, hidden
 
 
 def build_app():
@@ -1203,9 +1433,15 @@ def build_app():
                 value="Gemini" if GEMINI_API_KEY or not NVIDIA_API_KEY else "Nemotron", label="Model dịch",
                 info="Khi chọn Nemotron, Whisper trên Groq chép lời của bản thu và video. NVIDIA dịch và suy đoán người nói từ lời thoại.",
             )
-        verify = gr.Checkbox(
-            value=bool(GEMINI_API_KEY or NVIDIA_API_KEY), label="Tự động kiểm chứng",
-            info="Với văn bản, ảnh và PDF, Gemini 3.5 Flash-Lite kiểm chứng bản dịch của Hydrogen. Nemotron tự kiểm chứng.",
+        verify = gr.Radio(
+            choices=[
+                ("Tắt", ""),
+                ("Theo mô hình dịch", "auto"),
+                ("Gemini Helium", GEMINI_HELIUM_MODEL),
+            ],
+            value="auto" if GEMINI_API_KEY or NVIDIA_API_KEY else "",
+            label="Mô hình kiểm chứng",
+            info="Áp dụng cho văn bản, ảnh và PDF. Chế độ theo mô hình dịch dùng Flash-Lite hoặc Nemotron. Helium cần khóa Gemini.",
         )
 
         with gr.Accordion("Bổ sung ngữ cảnh và thuật ngữ (tùy chọn)", open=False):
@@ -1265,12 +1501,26 @@ def build_app():
                     type="filepath", file_types=VIDEO_EXTENSIONS,
                 )
                 video_button = gr.Button("Dịch và gắn phụ đề", variant="primary")
-                video_output = gr.Video(label="Video có phụ đề", interactive=False, buttons=["download"], format="mp4")
-                video_button.click(
-                    dich_video, inputs=[video_input, *model_inputs, direction],
-                    outputs=video_output, api_name="dich_video",
+                video_player = gr.HTML(
+                    html_template='<video aria-label="Video có phụ đề" controls playsinline></video>',
+                    css_template="video { display: block; width: 100%; max-height: 65vh; background: #000; }",
+                    js_on_load=(APP_DIR / "video_player.js").read_text(encoding="utf-8"),
+                    label="Video có phụ đề",
                 )
-                video_input.change(lambda: None, outputs=video_output, queue=False)
+                video_inputs = [video_input, *model_inputs, direction]
+                video_job = video_button.click(
+                    dich_video_tung_buoc, inputs=video_inputs, outputs=video_player,
+                    show_progress="hidden", api_name="dich_video_tung_buoc", api_visibility="private",
+                    concurrency_id="video_translation",
+                )
+                video_output = gr.Video(label="Video có phụ đề", interactive=False, visible=False, format="mp4")
+                gr.on(
+                    [], dich_video, inputs=video_inputs, outputs=video_output, api_name="dich_video",
+                    concurrency_id="video_translation",
+                )
+                video_input.change(
+                    lambda: None, outputs=video_player, cancels=[video_job], queue=False, show_progress="hidden",
+                )
 
             with gr.Tab("Hình ảnh"):
                 with gr.Row():
@@ -1298,6 +1548,9 @@ def build_app():
                     with gr.Column(scale=1):
                         pdf_input = gr.File(label="Tệp PDF cần dịch (tối đa 20 MB)", type="filepath", file_types=[".pdf"])
                         pdf_button = gr.Button("Dịch tài liệu PDF", variant="primary")
+                        pdf_progress = gr.HTML(
+                            visible=False, css_template="progress { display: block; width: 100%; }",
+                        )
                         pdf_output = gr.File(label="Tải bản dịch PDF", interactive=False)
                     with gr.Column(scale=2):
                         pdf_page = gr.Dropdown(label="Trang xem trước", visible=False, interactive=True)
@@ -1307,11 +1560,21 @@ def build_app():
                         )
                 pdf_review = gr.Textbox(label="Kiểm chứng theo trang gốc", interactive=False, lines=4, max_lines=18)
                 pdf_results = [pdf_output, pdf_path_state, pdf_page, pdf_preview, pdf_review]
-                pdf_button.click(
-                    dich_pdf_va_kiem_chung, inputs=[pdf_input, *translation_inputs],
-                    outputs=pdf_results, api_name="dich_tai_lieu",
+                pdf_live_results = [*pdf_results, pdf_progress]
+                pdf_inputs = [pdf_input, *translation_inputs]
+                pdf_job = pdf_button.click(
+                    dich_pdf_tung_buoc, inputs=pdf_inputs, outputs=pdf_live_results, show_progress="hidden",
+                    api_name="dich_pdf_tung_buoc", api_visibility="private", concurrency_id="pdf_translation",
                 )
-                pdf_input.change(lambda: (*xoa_ket_qua_pdf()[1:], ""), outputs=pdf_results, queue=False)
+                gr.on(
+                    [], dich_pdf_va_kiem_chung, inputs=pdf_inputs, outputs=pdf_results,
+                    api_name="dich_tai_lieu", concurrency_id="pdf_translation",
+                )
+                pdf_input.change(
+                    lambda: (*xoa_ket_qua_pdf()[1:], "", gr.update(visible=False)),
+                    outputs=pdf_live_results, cancels=[pdf_job],
+                    queue=False, show_progress="hidden",
+                )
                 pdf_page.input(xem_trang_pdf, inputs=[pdf_page, pdf_path_state], outputs=pdf_preview, queue=False)
 
     return app

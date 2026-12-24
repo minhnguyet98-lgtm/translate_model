@@ -14,7 +14,6 @@ from google.genai import types
 from langsmith import Client
 from langsmith.utils import tracing_is_enabled
 from PIL import Image
-from pypdf import PageObject, PdfReader
 from reportlab.pdfgen.canvas import Canvas
 
 import en2vi_llm_translator as translator
@@ -48,8 +47,8 @@ class TranslatorTests(unittest.TestCase):
 
             self.assertEqual(engine.call_count, 2)
             self.assertEqual(json.loads(cache_path.read_bytes()), {"translation": "    Repaired"})
-            text = PdfReader(result).pages[0].extract_text()
-            self.assertIn("\n    Repaired\n", text)
+            with pymupdf.open(result) as document:
+                self.assertIn("\n    Repaired\n", document[0].get_text())
 
     def test_image_warns_when_translation_cannot_fit(self):
         image = Image.new("RGB", (100, 100), "white")
@@ -61,8 +60,8 @@ class TranslatorTests(unittest.TestCase):
 
     def test_pdf_export_preserves_indentation_and_consecutive_spaces(self):
         pdf = translator.xuat_pdf_tieng_viet("Column A    Column B\n\tIndented line")
-        text = PdfReader(io.BytesIO(pdf)).pages[0].extract_text()
-        self.assertEqual(text, "Column A    Column B\n    Indented line\n")
+        with pymupdf.open(stream=pdf, filetype="pdf") as document:
+            self.assertEqual(document[0].get_text(), "Column A    Column B\n    Indented line\n")
 
     def test_pdf_export_aligns_columns_with_equal_character_offsets(self):
         pdf = translator.xuat_pdf_tieng_viet("WWWW    Mức giá\niiii    Mức giá")
@@ -78,7 +77,6 @@ class TranslatorTests(unittest.TestCase):
             tempfile.TemporaryDirectory() as directory,
             patch.object(translator, "PROGRESS_DIR", Path(directory) / "cache"),
             patch.object(translator, "translate_engine", return_value=json.dumps(response)) as engine,
-            patch.object(PageObject, "extract_text", return_value=""),
         ):
             source = Path(directory) / "source.pdf"
             with pymupdf.open() as document:
@@ -100,6 +98,66 @@ class TranslatorTests(unittest.TestCase):
                 spans = result[0].get_text("dict")["blocks"][0]["lines"][0]["spans"]
                 self.assertEqual([span["text"].replace("\xa0", " ") for span in spans], [heading])
         self.assertEqual(json.loads(engine.call_args.args[0])["source_to_translate"], ["MAKE THAT WINE!"])
+
+    def test_pdf_shows_each_translated_page_before_export_and_review(self):
+        responses = ['{"translation":["Trang đầu"]}', '{"translation":["Trang cuối"]}']
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(translator, "PROGRESS_DIR", Path(directory) / "cache"),
+            patch.object(translator.gr.utils, "get_upload_folder", return_value=directory),
+            patch.object(translator, "translate_engine", side_effect=responses) as engine,
+            patch.object(translator, "kiem_chung_ban_dich", return_value="Đạt") as review,
+        ):
+            source = Path(directory) / "source.pdf"
+            with pymupdf.open() as document:
+                document.new_page(width=250, height=120).insert_text((30, 50), "First page")
+                document.new_page(width=250, height=120)
+                document.new_page(width=250, height=120).insert_text((30, 50), "Last page")
+                document.save(source)
+
+            stream = translator.dich_pdf_tung_buoc(source, "", 200)
+            initial = next(stream)
+            self.assertIsNone(initial[3])
+            self.assertTrue(initial[5]["visible"])
+            self.assertIn("<progress>", initial[5]["value"])
+            for call_count, page_number in enumerate((1, 3), start=1):
+                path, previews, pages, image, review_text, progress = next(stream)
+                self.assertEqual(path, gr.skip())
+                self.assertEqual(pages["choices"], list(previews))
+                self.assertEqual(translator.xem_trang_pdf(page_number, previews), previews[page_number])
+                if call_count == 1:
+                    self.assertEqual(pages["value"], page_number)
+                    self.assertEqual(image, previews[page_number])
+                else:
+                    self.assertNotIn("value", pages)
+                    self.assertEqual(image, gr.skip())
+                source_image, _ = translator.tao_anh_trang_pdf(source, page_number)
+                with Image.open(previews[page_number]) as translated:
+                    self.assertNotEqual(translated.tobytes(), source_image.tobytes())
+                self.assertEqual(engine.call_count, call_count)
+                self.assertEqual(review_text, gr.skip())
+                self.assertIn(f'value="{page_number}" max="3"', progress["value"])
+                review.assert_not_called()
+                self.assertEqual(list(Path(directory).rglob("translated_*.pdf")), [])
+
+            path, preview_path, pages, image, review_text, progress = next(stream)
+            self.assertEqual(path, preview_path)
+            self.assertEqual(pages["choices"], [1, 2, 3])
+            self.assertNotIn("value", pages)
+            self.assertEqual(image, gr.skip())
+            self.assertTrue(pages["interactive"])
+            self.assertIn("Đang kiểm chứng", progress["value"])
+            review.assert_not_called()
+            with pymupdf.open(path) as result:
+                self.assertTrue(result[0].search_for("Trang đầu"))
+                self.assertFalse(result[1].get_text().strip())
+                self.assertTrue(result[2].search_for("Trang cuối"))
+
+            *unchanged, review_text, progress = next(stream)
+            self.assertEqual(unchanged, [gr.skip()] * 4)
+            self.assertIn("Đã kiểm chứng 2 / 2", review_text)
+            self.assertFalse(progress["visible"])
+            self.assertEqual(list(stream), [])
 
     def test_pdf_table_cells_stay_in_their_own_columns(self):
         with pymupdf.open() as document:
@@ -137,6 +195,9 @@ class TranslatorTests(unittest.TestCase):
 
             status, path, *_ = translator.dich_tai_lieu(source, "", 200)
             self.assertIsNotNone(path, status)
+            first_page, second_page = [json.loads(call.args[0]) for call in engine.call_args_list]
+            self.assertEqual(first_page["next_page_start"], "There is room on this page too.")
+            self.assertTrue(second_page["previous_page_end"].endswith("The second line has more room."))
             with pymupdf.open(path) as result:
                 spans = [
                     (page.number, span)
@@ -287,6 +348,42 @@ class TranslatorTests(unittest.TestCase):
                 self.assertLess(gray.crop((0, 0, 320, 160)).getextrema()[1], 32)
                 self.assertGreater(gray.crop((0, 160, 320, 240)).getextrema()[1], 180)
 
+    def test_video_yields_playable_segments_before_export_with_original_timestamps(self):
+        def fake_ffmpeg(command, work_dir, timeout, message):
+            if command[-1] == "speech.wav":
+                with wave.open(str(work_dir / "speech.wav"), "wb") as audio:
+                    audio.setnchannels(1)
+                    audio.setsampwidth(2)
+                    audio.setframerate(16000)
+                    audio.writeframes(b"\0" * (16000 * 2 * 3))
+            elif command[-1] == "video_phu_de.mp4":
+                self.assertIn("00:00:02,000 --> 00:00:03,000", (work_dir / "subs.srt").read_text(encoding="utf-8"))
+            elif command[-1] == "doan_002.mp4":
+                self.assertIn("00:00:00,000 --> 00:00:01,000", (work_dir / "doan.srt").read_text(encoding="utf-8"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.mp4"
+            source.touch()
+            first = {"start_ms": 0, "end_ms": 900, "translation": "Đoạn đầu"}
+            last = {"start_ms": 0, "end_ms": 1200, "translation": "Đoạn cuối"}
+            with (
+                patch.object(translator, "VIDEO_CHUNK_SECONDS", 1),
+                patch.object(translator, "chay_ffmpeg", side_effect=fake_ffmpeg) as ffmpeg,
+                patch.object(translator, "dich_cac_doan_am_thanh", side_effect=[[first], [], [last]]) as translate,
+                patch.object(translator.gr.processing_utils, "save_file_to_cache",
+                             side_effect=lambda path, _: str(path)),
+            ):
+                stream = translator.dich_video_tung_buoc(source, "", 500)
+                self.assertIsNone(next(stream))
+                self.assertEqual(next(stream)["segment"]["orig_name"], "doan_000.mp4")
+                translate.assert_called_once()
+                self.assertEqual(ffmpeg.call_count, 2)
+                self.assertEqual(next(stream)["segment"]["orig_name"], "doan_001.mp4")
+                self.assertEqual(next(stream)["segment"]["orig_name"], "doan_002.mp4")
+                self.assertEqual(translate.call_count, 3)
+                self.assertEqual(next(stream)["complete"]["orig_name"], "video_phu_de.mp4")
+                self.assertEqual(list(stream), [])
+
     def test_oversized_image_and_pdf_are_rejected_before_model_call(self):
         with (
             tempfile.TemporaryDirectory() as directory,
@@ -302,6 +399,22 @@ class TranslatorTests(unittest.TestCase):
         self.assertIn("PDF vượt dung lượng", status)
         self.assertIsNone(result)
         engine.assert_not_called()
+
+    def test_invalid_and_password_protected_pdfs_are_rejected_before_model_call(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(translator, "translate_engine") as engine:
+            path = Path(directory) / "source.pdf"
+            path.write_bytes(b"invalid PDF")
+            status, result, *_ = translator.dich_tai_lieu(path, "", 100)
+            self.assertIn("Không đọc được PDF", status)
+            self.assertIsNone(result)
+
+            with pymupdf.open() as document:
+                document.new_page().insert_text((50, 50), "Hello")
+                document.save(path, encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="test-password")
+            status, result, *_ = translator.dich_tai_lieu(path, "", 100)
+            self.assertIn("PDF được bảo vệ bằng mật khẩu", status)
+            self.assertIsNone(result)
+            engine.assert_not_called()
 
     def test_trace_hides_translation_payloads_and_disables_nested_traces(self):
         def translate(*args):
@@ -355,6 +468,75 @@ class TranslatorTests(unittest.TestCase):
         for call in engine.call_args_list:
             self.assertIn("tiếng Việt sang tiếng Anh", call.args[1])
         self.assertIn("Giữ giọng thân mật", engine.call_args_list[0].args[1])
+
+    def test_helium_reviews_nemotron_translation(self):
+        with (
+            patch.object(translator, "GEMINI_API_KEY", "mock-key"),
+            patch.object(translator, "translate_with_nemotron", return_value="Xin chào") as nemotron,
+            patch("google.genai.models.Models.generate_content") as generate,
+            translator.tracing_context(enabled=False),
+        ):
+            generate.return_value = types.GenerateContentResponse(candidates=[types.Candidate(
+                finish_reason="STOP", content=types.Content(role="model", parts=[
+                    types.Part(text='{"verdict": "pass", "issues": []}'),
+                ]),
+            )])
+            result = translator.dich_van_ban_va_kiem_chung(
+                "Hello", "", 100, provider="Nemotron", verify="gemini-helium",
+            )
+
+        self.assertEqual(result, ("Xin chào", "Chưa phát hiện lỗi"))
+        nemotron.assert_called_once()
+        generate.assert_called_once()
+        self.assertEqual(generate.call_args.kwargs["model"].removeprefix("models/"), "gemini-helium")
+        self.assertEqual(generate.call_args.kwargs["config"].response_json_schema, translator.REVIEW_SCHEMA)
+
+    def test_helium_review_missing_key_keeps_translation(self):
+        with (
+            patch.object(translator, "GEMINI_API_KEY", ""),
+            patch.object(translator, "translate_engine", return_value="Xin chào") as engine,
+        ):
+            translation, review = translator.dich_van_ban_va_kiem_chung(
+                "Hello", "", 100, provider="Nemotron", verify="gemini-helium",
+            )
+            engine.assert_called_once()
+        self.assertEqual(translation, "Xin chào")
+        self.assertIn("GEMINI_API_KEY", review)
+
+    def test_helium_selection_reaches_image_and_pdf_review(self):
+        verdict = '{"verdict": "pass", "issues": []}'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "page.pdf"
+            with pymupdf.open() as document:
+                document.new_page().insert_text((50, 60), "Hello everyone")
+                document.save(source)
+            image = root / "page.png"
+            Image.new("RGB", (100, 100), "white").save(image)
+            with (
+                patch.object(translator, "GEMINI_API_KEY", "mock-key"),
+                patch.object(translator, "PROGRESS_DIR", root / "cache"),
+                patch.object(translator, "translate_engine", side_effect=[
+                    '{"translation": ["Xin chào"]}', verdict, verdict,
+                ]) as engine,
+                patch.object(translator, "dich_anh_da_doc", return_value=(Image.new("RGB", (100, 100)), "Xin chào")),
+            ):
+                output, *_, pdf_review = translator.dich_pdf_va_kiem_chung(source, "", 200, verify="gemini-helium")
+                _, _, image_review = translator.dich_anh_va_kiem_chung(image, "", 200, verify="gemini-helium")
+
+        self.assertIsNotNone(output)
+        self.assertIn("Chưa phát hiện lỗi", pdf_review)
+        self.assertEqual(image_review, "Chưa phát hiện lỗi")
+        _, pdf_call, image_call = engine.call_args_list
+        self.assertEqual(pdf_call.kwargs["gemini_model"], "gemini-helium")
+        self.assertEqual(image_call.kwargs["gemini_model"], "gemini-helium")
+        self.assertEqual(image_call.kwargs["media"][1], "image/png")
+
+    def test_off_selection_skips_review(self):
+        with patch.object(translator, "translate_engine", return_value="Xin chào") as engine:
+            result = translator.dich_van_ban_va_kiem_chung("Hello", "", 100, verify="")
+            engine.assert_called_once()
+        self.assertEqual(result, ("Xin chào", ""))
 
     def test_gemini_transcribes_and_translates_audio_in_one_call(self):
         segments = [
@@ -431,7 +613,10 @@ class TranslatorTests(unittest.TestCase):
         self.assertEqual(dict(settings["Model dịch"]["choices"]), {
             "Gemini 4 Hydrogen": "Gemini", "NVIDIA Nemotron 3 Nano Omni": "Nemotron",
         })
-        self.assertTrue(settings["Tự động kiểm chứng"]["value"])
+        self.assertEqual(settings["Mô hình kiểm chứng"]["value"], "auto")
+        self.assertEqual(dict(settings["Mô hình kiểm chứng"]["choices"]), {
+            "Tắt": "", "Theo mô hình dịch": "auto", "Gemini Helium": "gemini-helium",
+        })
 
     def mock_nemotron(self, respond):
         # Exercise the real SDK, replacing only HTTP, and fail on any call to Google.
@@ -495,6 +680,29 @@ class TranslatorTests(unittest.TestCase):
             self.assertEqual(requests[1]["translation"], "Xin chào")
             with pymupdf.open(output) as pdf:
                 self.assertTrue(pdf[0].search_for("Xin chào"))
+
+    def test_nemotron_pdf_review_retries_token_limit_and_checks_later_pages(self):
+        calls = []
+
+        def respond(request):
+            body = json.loads(request.content)
+            page = json.loads(body["messages"][1]["content"])["source_text"]
+            budget = body["max_tokens"]
+            calls.append((page, budget))
+            if page == "First" or budget == 2048:
+                return httpx.Response(200, json={"choices": [{
+                    "finish_reason": "length", "message": {"role": "assistant", "content": ""},
+                }]})
+            return self.nvidia_response(request, {"verdict": "pass", "issues": []})
+
+        self.mock_nemotron(respond)
+        pages = [(1, {"source_text": "First", "translation": "Một"}),
+                 (2, {"source_text": "Second", "translation": "Hai"})]
+        result = translator.kiem_chung_cac_trang_pdf(pages, None, "", "", "Nemotron", True, "en-vi")
+        self.assertEqual(calls, [("First", 2048), ("First", 8192), ("Second", 2048), ("Second", 8192)])
+        self.assertIn("Đã kiểm chứng 1 / 2", result)
+        self.assertIn("Trang 1 · Chưa kiểm chứng được", result)
+        self.assertIn("Trang 2 · Chưa phát hiện lỗi", result)
 
     def test_nemotron_keeps_whisper_times_and_translates_conversation(self):
         def respond(request):
