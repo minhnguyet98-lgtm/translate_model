@@ -219,11 +219,15 @@ def fit_block_story(block, text, size, rect, bottom, body):
 
 def stage_block(layers, rect, block, text, size, story, body, leading):
     expected = "".join(normalize("NFKC", text).replace("\u00ad", "-").split())
-    for padding in (None, 0.45):
+    # Story fits line boxes, but glyphs can extend beyond them. Reserve room for
+    # that overhang on the last attempt without expanding the replacement area.
+    inset = min(0.5, rect.width / 20, rect.height / 20)
+    for padding, margin in ((None, 0), (0.45, 0), (0.24, inset)):
         if padding is not None:
             story = make_story(block, text, size, body=body, leading=leading, padding=padding)
         layer = layers.new_page(width=rect.width, height=rect.height)
-        remaining, _ = layer.insert_htmlbox(layer.rect, story, scale_low=0, rotate=block.rotation)
+        inner_rect = layer.rect + (margin, margin, -margin, -margin)
+        remaining, _ = layer.insert_htmlbox(inner_rect, story, scale_low=0, rotate=block.rotation)
         rendered = "".join(normalize("NFKC", layer.get_text()).replace("\u00ad", "-").split())
         ink = [pymupdf.Rect(bounds) for kind, bounds in layer.get_bboxlog() if kind == "fill-text"]
         # MuPDF's text log pads ink bounds by one point.
