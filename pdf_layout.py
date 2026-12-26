@@ -117,7 +117,7 @@ def is_prose_line(line, text):
 
 def continues_paragraph(previous, following):
     last_line, last_text = previous[-1]
-    next_line, next_text = following[0]
+    next_line, _ = following[0]
     if len(last_text.split()) < 5 or last_text.rstrip().rstrip("\"'”’)]").endswith((".", "!", "?", ":", ";")):
         return False
     if not all(is_prose_line(line, text) for line, text in (*previous, *following)):

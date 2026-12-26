@@ -16,10 +16,10 @@ if (-not (Test-Path -LiteralPath .env)) {
 
 Mở `.env` và điền khóa cho model bạn muốn dùng. Giữ khóa thật trên máy. File `.env.example` chỉ chứa tên biến.
 
-| Model | Khóa cần thiết | Kiểm chứng văn bản, ảnh và PDF |
+| Mô hình dịch | Khóa để dịch | Kiểm chứng mặc định |
 | --- | --- | --- |
-| Gemini 4 Hydrogen | `GEMINI_API_KEY` | Gemini 3.5 Flash-Lite |
-| NVIDIA Nemotron 3 Nano Omni | `NVIDIA_API_KEY` và thêm `GROQ_API_KEY` nếu dịch giọng nói hoặc video | Nemotron tự kiểm chứng |
+| Gemini 4 Hydrogen | `GEMINI_API_KEY` | NVIDIA Nemotron 3 Nano Omni |
+| NVIDIA Nemotron 3 Nano Omni | `NVIDIA_API_KEY` và thêm `GROQ_API_KEY` nếu dịch giọng nói hoặc video | Gemini 3.5 Flash-Lite |
 
 `LANGSMITH_API_KEY` là tùy chọn. Khởi động lại ứng dụng sau khi thay đổi `.env`.
 
@@ -29,13 +29,15 @@ Mở `.env` và điền khóa cho model bạn muốn dùng. Giữ khóa thật t
 
 Khi trình duyệt mở, chọn chiều dịch, model và loại dữ liệu. Nhấn `Ctrl+C` trong PowerShell để dừng.
 
+Ở mục **Mô hình kiểm chứng**, chọn **Tắt**, **Kiểm chứng chéo** hoặc **Gemini Helium**. Kiểm chứng chéo dùng cả `GEMINI_API_KEY` và `NVIDIA_API_KEY`. Nếu thiếu khóa kiểm chứng, ứng dụng vẫn trả bản dịch và báo khóa cần bổ sung. Gemini Helium dùng `GEMINI_API_KEY`. Cả hai chế độ kiểm chứng áp dụng cho văn bản, ảnh và PDF.
+
 ## Lưu ý khi dịch
 
 - Ứng dụng gửi nội dung cần xử lý tới API đã chọn. Với Nemotron, Whisper trên Groq chép lời bản thu hoặc âm thanh trích từ video, sau đó NVIDIA dịch lời thoại và ước đoán người nói.
 - Giọng nói và video không có bước kiểm chứng tự động.
 - Ảnh PNG hoặc JPEG tối đa 14 MB và 20 triệu điểm ảnh. Bản thu tối đa 14 MB.
 - PDF tối đa 20 MB. Trang không có lớp chữ được giữ nguyên. Với bản quét, có thể xuất từng trang thành ảnh rồi dùng tab Hình ảnh.
-- Video tối đa 100 MB và có đường tiếng dài tối đa 7 phút.
+- Video tối đa 100 MB và có đường tiếng dài tối đa 7 phút. Trình phát bắt đầu với đoạn đầu tiên đã gắn phụ đề và nhận thêm từng đoạn trong lúc dịch. Trình duyệt có thể tắt tiếng khi tự phát. Sau khi xử lý xong, trình phát chuyển sang tệp MP4 hoàn chỉnh để xem và tải.
 
 ## Kiểm thử
 

@@ -5,6 +5,7 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
+from threading import Barrier, Event
 from unittest.mock import patch
 
 import gradio as gr
@@ -14,12 +15,26 @@ from google.genai import types
 from langsmith import Client
 from langsmith.utils import tracing_is_enabled
 from PIL import Image
+from pypdf import PageObject, PdfReader
 from reportlab.pdfgen.canvas import Canvas
 
 import en2vi_llm_translator as translator
 
 
 class TranslatorTests(unittest.TestCase):
+    def test_pdf_text_prefers_pypdf_and_falls_back_per_page(self):
+        with pymupdf.open() as document:
+            for text in ("Other source", "Fallback for blank text", "Fallback for extraction error"):
+                document.new_page().insert_text((50, 50), text)
+            document.new_page()
+            reader = PdfReader(io.BytesIO(document.tobytes()))
+            with patch.object(PageObject, "extract_text", side_effect=["Primary text\n", " \n", ValueError(), ""]):
+                self.assertEqual(list(translator.trich_trang_co_van_ban(document, reader)), [
+                    (1, "Primary text"),
+                    (2, "Fallback for blank text"),
+                    (3, "Fallback for extraction error"),
+                ])
+
     def test_pdf_reuses_valid_cache_and_replaces_corrupt_page(self):
         with io.BytesIO() as source:
             canvas = Canvas(source)
@@ -118,8 +133,7 @@ class TranslatorTests(unittest.TestCase):
             stream = translator.dich_pdf_tung_buoc(source, "", 200)
             initial = next(stream)
             self.assertIsNone(initial[3])
-            self.assertTrue(initial[5]["visible"])
-            self.assertIn("<progress>", initial[5]["value"])
+            self.assertEqual(initial[5], {"label": "Đang dịch PDF…"})
             for call_count, page_number in enumerate((1, 3), start=1):
                 path, previews, pages, image, review_text, progress = next(stream)
                 self.assertEqual(path, gr.skip())
@@ -136,7 +150,7 @@ class TranslatorTests(unittest.TestCase):
                     self.assertNotEqual(translated.tobytes(), source_image.tobytes())
                 self.assertEqual(engine.call_count, call_count)
                 self.assertEqual(review_text, gr.skip())
-                self.assertIn(f'value="{page_number}" max="3"', progress["value"])
+                self.assertEqual((progress["completed"], progress["total"]), (page_number, 3))
                 review.assert_not_called()
                 self.assertEqual(list(Path(directory).rglob("translated_*.pdf")), [])
 
@@ -146,7 +160,7 @@ class TranslatorTests(unittest.TestCase):
             self.assertNotIn("value", pages)
             self.assertEqual(image, gr.skip())
             self.assertTrue(pages["interactive"])
-            self.assertIn("Đang kiểm chứng", progress["value"])
+            self.assertIn("Đang kiểm chứng", progress["label"])
             review.assert_not_called()
             with pymupdf.open(path) as result:
                 self.assertTrue(result[0].search_for("Trang đầu"))
@@ -156,8 +170,66 @@ class TranslatorTests(unittest.TestCase):
             *unchanged, review_text, progress = next(stream)
             self.assertEqual(unchanged, [gr.skip()] * 4)
             self.assertIn("Đã kiểm chứng 2 / 2", review_text)
-            self.assertFalse(progress["visible"])
+            self.assertTrue(progress["done"])
             self.assertEqual(list(stream), [])
+
+    def test_long_pdf_overlaps_requests_and_renders_later_previews_on_demand(self):
+        workers_started = Barrier(3)
+        third_finished = Event()
+
+        def translate_page(payload, *args, **kwargs):
+            data = json.loads(payload)
+            number = int(data["source_to_translate"][0].split()[-1])
+            if number == 1:
+                return '{"translation":["Bản dịch 1"],"document_context":"Bối cảnh chung"}'
+            self.assertEqual(data["document_context"], "Bối cảnh chung")
+            self.assertEqual(data["previous_page_end"], f"Page {number - 1}")
+            workers_started.wait(timeout=5)
+            if number == 3:
+                third_finished.set()
+            if number == 2:
+                self.assertTrue(third_finished.wait(timeout=5))
+            return json.dumps({"translation": [f"Bản dịch {number}"]})
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(translator, "PROGRESS_DIR", Path(directory) / "cache"),
+            patch.object(translator, "PDF_LONG_DOCUMENT_PAGES", 4),
+            patch.object(translator.gr.utils, "get_upload_folder", return_value=directory),
+            patch.object(translator, "translate_engine", side_effect=translate_page) as engine,
+            patch.object(translator, "xem_truoc_trang_da_dich", wraps=translator.xem_truoc_trang_da_dich) as preview,
+            patch.object(translator, "tao_anh_trang_pdf", wraps=translator.tao_anh_trang_pdf) as render_page,
+        ):
+            source = Path(directory) / "source.pdf"
+            with pymupdf.open() as document:
+                for number in range(1, 5):
+                    document.new_page(width=250, height=120).insert_text((30, 50), f"Page {number}")
+                document.save(source)
+
+            stream = translator.dich_pdf_tung_buoc(source, "", 200, verify=False)
+            next(stream)
+            for number in range(1, 5):
+                _, previews, choices, _, _, progress = next(stream)
+                self.assertEqual(progress["completed"], number)
+                self.assertEqual(choices["choices"], list(range(1, number + 1)))
+                if number == 1:
+                    engine.assert_called_once()
+                if number == 3:
+                    lazy_preview = translator.xem_trang_pdf(number, previews)
+                    original, _ = translator.tao_anh_trang_pdf(source, number)
+                    self.assertIsInstance(lazy_preview, Image.Image)
+                    self.assertNotEqual(lazy_preview.tobytes(), original.tobytes())
+
+            *_, export_progress = next(stream)
+            self.assertIn("Đang xuất", export_progress["label"])
+            path, *_ = next(stream)
+            preview.assert_called_once()
+            render_page.assert_called_once_with(source, 3)
+            self.assertEqual(engine.call_count, 4)
+            self.assertEqual(list(stream), [])
+            with pymupdf.open(path) as result:
+                for number, page in enumerate(result, 1):
+                    self.assertTrue(page.search_for(f"Bản dịch {number}"))
 
     def test_pdf_table_cells_stay_in_their_own_columns(self):
         with pymupdf.open() as document:
@@ -311,6 +383,21 @@ class TranslatorTests(unittest.TestCase):
             for span in spans:
                 self.assertAlmostEqual(span["size"], 11, delta=0.05)
 
+    def test_pdf_retries_a_tight_heading_with_descenders(self):
+        translation = "Tiêu đề tiếng Việt gượng"
+        with pymupdf.open() as document:
+            page = document.new_page()
+            page.insert_text((40, 65), "Synthetic heading has room", fontsize=20)
+            block, = translator.read_text_blocks(page)
+            block.rect.y1 = block.rect.y0 + 24
+            block.table_cell = True  # The box cannot grow down into the next row.
+
+            translator.replace_text_blocks(page, [block], [translation])
+
+            self.assertEqual(" ".join(page.get_text().split()), translation)
+            ink, = [bounds for kind, bounds in page.get_bboxlog() if kind == "fill-text"]
+            self.assertLessEqual(ink[3] - 1, block.rect.y1)
+
     def test_pdf_keeps_source_text_if_rendering_a_replacement_fails(self):
         with pymupdf.open() as document:
             page = document.new_page()
@@ -374,14 +461,22 @@ class TranslatorTests(unittest.TestCase):
                              side_effect=lambda path, _: str(path)),
             ):
                 stream = translator.dich_video_tung_buoc(source, "", 500)
-                self.assertIsNone(next(stream))
-                self.assertEqual(next(stream)["segment"]["orig_name"], "doan_000.mp4")
+                self.assertIsNone(next(stream)[0])
+                media, progress = next(stream)
+                self.assertEqual(media, gr.skip())
+                self.assertEqual((progress["completed"], progress["total"]), (0, 3000))
+                media, progress = next(stream)
+                self.assertEqual(media["segment"]["orig_name"], "doan_000.mp4")
+                self.assertEqual((progress["completed"], progress["total"]), (1000, 3000))
                 translate.assert_called_once()
                 self.assertEqual(ffmpeg.call_count, 2)
-                self.assertEqual(next(stream)["segment"]["orig_name"], "doan_001.mp4")
-                self.assertEqual(next(stream)["segment"]["orig_name"], "doan_002.mp4")
+                self.assertEqual(next(stream)[0]["segment"]["orig_name"], "doan_001.mp4")
+                self.assertEqual(next(stream)[0]["segment"]["orig_name"], "doan_002.mp4")
                 self.assertEqual(translate.call_count, 3)
-                self.assertEqual(next(stream)["complete"]["orig_name"], "video_phu_de.mp4")
+                self.assertIn("Đang xuất video", next(stream)[1]["label"])
+                media, progress = next(stream)
+                self.assertEqual(media["complete"]["orig_name"], "video_phu_de.mp4")
+                self.assertTrue(progress["done"])
                 self.assertEqual(list(stream), [])
 
     def test_oversized_image_and_pdf_are_rejected_before_model_call(self):
@@ -411,7 +506,9 @@ class TranslatorTests(unittest.TestCase):
             with pymupdf.open() as document:
                 document.new_page().insert_text((50, 50), "Hello")
                 document.save(path, encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="test-password")
-            status, result, *_ = translator.dich_tai_lieu(path, "", 100)
+            with patch.object(pymupdf, "open") as layout_reader:
+                status, result, *_ = translator.dich_tai_lieu(path, "", 100)
+            layout_reader.assert_not_called()
             self.assertIn("PDF được bảo vệ bằng mật khẩu", status)
             self.assertIsNone(result)
             engine.assert_not_called()
@@ -437,25 +534,23 @@ class TranslatorTests(unittest.TestCase):
         self.assertEqual(traces[0].inputs, {"provider": "Gemini", "max_tokens": 100})
         self.assertEqual(traces[0].outputs, {})
 
-    def test_hydrogen_translates_before_gemini_35_reviews(self):
+    def test_hydrogen_translates_before_nemotron_reviews(self):
         with (
             patch.object(translator, "GEMINI_API_KEY", "mock-key"),
+            patch.object(translator, "translate_with_nemotron", return_value='{"verdict": "pass", "issues": []}') as review,
             patch("google.genai.models.Models.generate_content") as generate,
             translator.tracing_context(enabled=False),
         ):
-            generate.side_effect = [
-                types.GenerateContentResponse(candidates=[types.Candidate(
-                    finish_reason="STOP", content=types.Content(role="model", parts=[types.Part(text=text)]),
-                )])
-                for text in ("Xin chào", '{"verdict": "pass", "issues": []}')
-            ]
+            generate.return_value = types.GenerateContentResponse(candidates=[types.Candidate(
+                finish_reason="STOP", content=types.Content(role="model", parts=[types.Part(text="Xin chào")]),
+            )])
             result = translator.dich_van_ban_va_kiem_chung("Hello", "", 100)
         self.assertEqual(result, ("Xin chào", "Chưa phát hiện lỗi"))
-        translation, review = generate.call_args_list
-        self.assertEqual(translation.kwargs["model"].removeprefix("models/"), "gemini-4-hydrogen")
-        self.assertEqual(review.kwargs["model"].removeprefix("models/"), "gemini-3.5-flash-lite")
-        self.assertEqual(review.kwargs["config"].response_json_schema, translator.REVIEW_SCHEMA)
-        self.assertIn("Xin chào", review.kwargs["contents"][0].parts[0].text)
+        generate.assert_called_once()
+        review.assert_called_once()
+        self.assertEqual(generate.call_args.kwargs["model"].removeprefix("models/"), "gemini-4-hydrogen")
+        self.assertEqual(review.call_args.args[3], translator.REVIEW_SCHEMA)
+        self.assertEqual(json.loads(review.call_args.args[0])["translation"], "Xin chào")
 
     def test_reverse_direction_reaches_translation_and_review(self):
         review = '{"verdict": "pass", "issues": []}'
@@ -503,6 +598,19 @@ class TranslatorTests(unittest.TestCase):
         self.assertEqual(translation, "Xin chào")
         self.assertIn("GEMINI_API_KEY", review)
 
+    def test_cross_review_missing_key_keeps_translation(self):
+        for provider, translate, review_key in (
+            ("Gemini", "translate_with_gemini", "NVIDIA_API_KEY"),
+            ("Nemotron", "translate_with_nemotron", "GEMINI_API_KEY"),
+        ):
+            with self.subTest(provider=provider), patch.object(translator, review_key, ""), patch.object(
+                translator, translate, return_value="Xin chào",
+            ) as model:
+                translation, review = translator.dich_van_ban_va_kiem_chung("Hello", "", 100, provider=provider)
+                model.assert_called_once()
+                self.assertEqual(translation, "Xin chào")
+                self.assertIn(review_key, review)
+
     def test_helium_selection_reaches_image_and_pdf_review(self):
         verdict = '{"verdict": "pass", "issues": []}'
         with tempfile.TemporaryDirectory() as directory:
@@ -517,20 +625,24 @@ class TranslatorTests(unittest.TestCase):
                 patch.object(translator, "GEMINI_API_KEY", "mock-key"),
                 patch.object(translator, "PROGRESS_DIR", root / "cache"),
                 patch.object(translator, "translate_engine", side_effect=[
-                    '{"translation": ["Xin chào"]}', verdict, verdict,
+                    '{"translation": ["Xin chào"]}', verdict, verdict, verdict,
                 ]) as engine,
                 patch.object(translator, "dich_anh_da_doc", return_value=(Image.new("RGB", (100, 100)), "Xin chào")),
             ):
                 output, *_, pdf_review = translator.dich_pdf_va_kiem_chung(source, "", 200, verify="gemini-helium")
                 _, _, image_review = translator.dich_anh_va_kiem_chung(image, "", 200, verify="gemini-helium")
+                _, _, cross_review = translator.dich_anh_va_kiem_chung(image, "", 200)
 
         self.assertIsNotNone(output)
         self.assertIn("Chưa phát hiện lỗi", pdf_review)
         self.assertEqual(image_review, "Chưa phát hiện lỗi")
-        _, pdf_call, image_call = engine.call_args_list
+        self.assertEqual(cross_review, "Chưa phát hiện lỗi")
+        _, pdf_call, image_call, cross_call = engine.call_args_list
         self.assertEqual(pdf_call.kwargs["gemini_model"], "gemini-helium")
         self.assertEqual(image_call.kwargs["gemini_model"], "gemini-helium")
         self.assertEqual(image_call.kwargs["media"][1], "image/png")
+        self.assertEqual(cross_call.kwargs["provider"], "Nemotron")
+        self.assertEqual(cross_call.kwargs["media"][1], "image/png")
 
     def test_off_selection_skips_review(self):
         with patch.object(translator, "translate_engine", return_value="Xin chào") as engine:
@@ -566,6 +678,54 @@ class TranslatorTests(unittest.TestCase):
             with self.assertRaises(gr.Error):
                 translator.dich_giong_noi(None, "", 100)
         engine.assert_not_called()
+
+    def test_voice_stream_updates_player_and_both_textboxes_before_the_next_chunk(self):
+        first_cue = {"start_ms": 0, "end_ms": 850, "translation": "Xin chào"}
+        first = {**first_cue, "speaker": "1", "transcript": "Hello"}
+        last = {"start_ms": 100, "end_ms": 1200, "speaker": "1", "transcript": "Goodbye", "translation": "Tạm biệt"}
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(translator.gr.utils, "get_upload_folder", return_value=directory),
+            patch.object(translator, "AUDIO_CHUNK_SECONDS", 1),
+            patch.object(translator, "dich_cac_doan_am_thanh", side_effect=[[first], [], [last]]) as engine,
+        ):
+            source = Path(directory) / "source.wav"
+            with wave.open(str(source), "wb") as audio:
+                audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                audio.writeframes(b"\0\0" * 16000 * 3)
+
+            stream = translator.dich_giong_noi_tung_buoc(source, "", 500)
+            initial = next(stream)
+            self.assertIsNone(initial[0])
+            self.assertEqual(initial[2:], ("", ""))
+            update, progress, _, _ = next(stream)
+            self.assertEqual(update, gr.skip())
+            self.assertEqual((progress["completed"], progress["total"]), (0, 3000))
+            update, progress, transcript, translation = next(stream)
+            self.assertEqual(update["until_ms"], 1000)
+            self.assertEqual((progress["completed"], progress["total"]), (1000, 3000))
+            self.assertEqual(update["cues"], [first_cue])
+            self.assertTrue(transcript.endswith("Hello"))
+            self.assertTrue(translation.endswith("Xin chào"))
+            self.assertTrue(Path(update["audio"]["path"]).is_file())
+            engine.assert_called_once()
+            self.assertTrue(engine.call_args.kwargs["allow_empty"])
+            update, _, transcript, translation = next(stream)
+            self.assertEqual(update, {"until_ms": 2000, "cues": []})
+            self.assertEqual((transcript, translation), (gr.skip(), gr.skip()))
+            update, _, transcript, translation = next(stream)
+            self.assertEqual(update, {"until_ms": 3000, "cues": [
+                {"start_ms": 2100, "end_ms": 3000, "translation": "Tạm biệt"},
+            ]})
+            self.assertIn("Hello", transcript)
+            self.assertTrue(transcript.endswith("Goodbye"))
+            self.assertIn("Xin chào", translation)
+            self.assertTrue(translation.endswith("Tạm biệt"))
+            self.assertIn("00:00:02,100 → 00:00:03,000", translation)
+            update, progress, _, _ = next(stream)
+            self.assertEqual(update, {"complete": True})
+            self.assertTrue(progress["done"])
+            self.assertEqual(list(stream), [])
 
     def test_langchain_passes_audio_and_schema_to_gemini(self):
         expected = {"segments": [
@@ -605,6 +765,31 @@ class TranslatorTests(unittest.TestCase):
             ):
                 translator.translate_engine("Hello", "Translate to Vietnamese", 100)
 
+    def test_gemini_image_switches_to_flash_lite_on_429(self):
+        response = types.GenerateContentResponse(candidates=[types.Candidate(
+            finish_reason="STOP", content=types.Content(role="model", parts=[types.Part(
+                text=json.dumps({"regions": [{"box_2d": [100, 100, 800, 900], "translation": "Xin chào"}]}),
+            )]),
+        )])
+        with (
+            patch.object(translator, "GEMINI_API_KEY", "mock-key"),
+            patch("google.genai.models.Models.generate_content", side_effect=[
+                translator.errors.ClientError(429, {"error": {"code": 429, "message": "Limit reached"}}), response,
+            ]) as generate,
+            patch.object(gr, "Warning") as warning,
+        ):
+            _, translation = translator.dich_anh_da_doc(
+                Image.new("RGB", (240, 100), "white"), (b"image-data", "image/png"), "", 100, "", "", "Gemini",
+            )
+
+        self.assertEqual(translation, "Xin chào")
+        primary, fallback = [call.kwargs for call in generate.call_args_list]
+        self.assertEqual(primary["model"].removeprefix("models/"), "gemini-4-hydrogen")
+        self.assertNotIn(429, primary["config"].http_options.retry_options.http_status_codes)
+        self.assertEqual(fallback["model"].removeprefix("models/"), "gemini-3.5-flash-lite")
+        self.assertEqual(fallback["config"].response_json_schema, translator.IMAGE_TRANSLATION_SCHEMA)
+        warning.assert_called_once()
+
     def test_gemini_translation_and_review_are_enabled_when_configured(self):
         with patch.object(translator, "GEMINI_API_KEY", "mock-gemini"):
             app = translator.build_app()
@@ -615,7 +800,7 @@ class TranslatorTests(unittest.TestCase):
         })
         self.assertEqual(settings["Mô hình kiểm chứng"]["value"], "auto")
         self.assertEqual(dict(settings["Mô hình kiểm chứng"]["choices"]), {
-            "Tắt": "", "Theo mô hình dịch": "auto", "Gemini Helium": "gemini-helium",
+            "Tắt": "", "Kiểm chứng chéo": "auto", "Gemini Helium": "gemini-helium",
         })
 
     def mock_nemotron(self, respond):
@@ -638,37 +823,32 @@ class TranslatorTests(unittest.TestCase):
             "finish_reason": "stop", "message": {"role": "assistant", "content": json.dumps(data)},
         }]})
 
-    def test_nemotron_translates_and_reviews_text_without_google_or_groq(self):
+    def test_nemotron_translates_text_without_google_or_groq_when_review_is_off(self):
         def respond(request):
             payload = json.loads(request.content)
             self.assertEqual(request.url.host, "integrate.api.nvidia.com")
-            if "response_format" in payload:
-                return self.nvidia_response(request, {"verdict": "pass", "issues": []})
+            self.assertNotIn("response_format", payload)
             return httpx.Response(200, json={"choices": [{
                 "finish_reason": "stop", "message": {"role": "assistant", "content": "Xin chào"},
             }]})
 
         self.mock_nemotron(respond)
         with patch.object(translator, "GEMINI_API_KEY", ""), patch.object(translator, "GROQ_API_KEY", ""):
-            result = translator.dich_van_ban_va_kiem_chung("Hello", "", 500, provider="Nemotron")
-        self.assertEqual(result, ("Xin chào", "Chưa phát hiện lỗi"))
+            result = translator.dich_van_ban_va_kiem_chung("Hello", "", 500, provider="Nemotron", verify=False)
+        self.assertEqual(result, ("Xin chào", ""))
 
-    def test_nemotron_translates_and_reviews_pdf_without_gemini(self):
-        requests = []
-
+    def test_flash_lite_reviews_nemotron_pdf(self):
         def respond(request):
             body = json.loads(request.content)
             payload = json.loads(body["messages"][1]["content"])
-            requests.append(payload)
-            if "source_to_translate" in payload:
-                self.assertEqual(payload["source_to_translate"], {"t1": "Hello everyone"})
-                return self.nvidia_response(request, {"t1": "Xin chào"})
-            return self.nvidia_response(request, {"verdict": "pass", "issues": []})
+            self.assertEqual(payload["source_to_translate"], {"t1": "Hello everyone"})
+            return self.nvidia_response(request, {"t1": "Xin chào"})
 
         self.mock_nemotron(respond)
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.object(translator, "PROGRESS_DIR", Path(directory) / "cache"),
+            patch.object(translator, "translate_with_gemini", return_value='{"verdict": "pass", "issues": []}') as flash,
         ):
             source = Path(directory) / "input.pdf"
             with pymupdf.open() as document:
@@ -677,7 +857,9 @@ class TranslatorTests(unittest.TestCase):
             output, *_, review = translator.dich_pdf_va_kiem_chung(source, "", 500, provider="Nemotron")
             self.assertIsNotNone(output)
             self.assertIn("Chưa phát hiện lỗi", review)
-            self.assertEqual(requests[1]["translation"], "Xin chào")
+            flash.assert_called_once()
+            self.assertEqual(flash.call_args.args[-1], "gemini-3.5-flash-lite")
+            self.assertEqual(json.loads(flash.call_args.args[0])["translation"], "Xin chào")
             with pymupdf.open(output) as pdf:
                 self.assertTrue(pdf[0].search_for("Xin chào"))
 
@@ -698,7 +880,7 @@ class TranslatorTests(unittest.TestCase):
         self.mock_nemotron(respond)
         pages = [(1, {"source_text": "First", "translation": "Một"}),
                  (2, {"source_text": "Second", "translation": "Hai"})]
-        result = translator.kiem_chung_cac_trang_pdf(pages, None, "", "", "Nemotron", True, "en-vi")
+        result = translator.kiem_chung_cac_trang_pdf(pages, None, "", "", "Gemini", True, "en-vi")
         self.assertEqual(calls, [("First", 2048), ("First", 8192), ("Second", 2048), ("Second", 8192)])
         self.assertIn("Đã kiểm chứng 1 / 2", result)
         self.assertIn("Trang 1 · Chưa kiểm chứng được", result)
